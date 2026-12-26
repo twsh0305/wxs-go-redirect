@@ -81,12 +81,14 @@
                     var resp = JSON.parse(xhr.responseText);
                     if (resp.success && resp.data && resp.data.nonce) {
                         callback(resp.data.nonce);
+                        return;
                     }
                 } catch (e) {}
             }
+            callback(null);
         };
-        xhr.onerror = function () {};
-        xhr.ontimeout = function () {};
+        xhr.onerror = function () { callback(null); };
+        xhr.ontimeout = function () { callback(null); };
         xhr.send();
     }
 
@@ -108,12 +110,14 @@
                     var resp = JSON.parse(xhr.responseText);
                     if (resp.success && resp.data && resp.data.nonces) {
                         callback(resp.data.nonces);
+                        return;
                     }
                 } catch (e) {}
             }
+            callback(null);
         };
-        xhr.onerror = function () {};
-        xhr.ontimeout = function () {};
+        xhr.onerror = function () { callback(null); };
+        xhr.ontimeout = function () { callback(null); };
         xhr.send();
     }
 
@@ -123,6 +127,7 @@
      * @param {string|Object} nonces 9.1 为单值字符串，9.2+ 为 {golink: 签名}
      */
     function updateLinks(nonces) {
+        if (!nonces) return 0;
         var links = findGoLinks();
         var updated = 0;
 
@@ -149,6 +154,67 @@
             console.log('[外链重定向] 已刷新 ' + updated + ' 个链接的 nonce');
         }
         return updated;
+    }
+
+    // 点击时才按需刷新：页面自带的 nonce 若仍在有效期就直接用，过期/缺失才请求。
+    var clickPending = false;
+
+    function nonceExpiry(href) {
+        if (!href) return 0;
+        var m = href.match(/[?&]nonce=([^&#]+)/);
+        if (!m) return 0;
+        var raw = m[1];
+        try { raw = decodeURIComponent(raw); } catch (e) {}
+        var t = raw.match(/\|(\d+)$/);
+        return t ? parseInt(t[1], 10) : 0;
+    }
+
+    function linkNeedsRefresh(link) {
+        if (SIGN_MODE) {
+            var exp = nonceExpiry(link.getAttribute('href') || link.href || '');
+            return !exp || exp <= now() + 60;
+        }
+        return currentTick() > _cachedTick;
+    }
+
+    function handleGoLinkClick(event) {
+        if (event.defaultPrevented) return;
+        var link = event.target && event.target.closest ? event.target.closest(LINK_SELECTOR) : null;
+        if (!link || !linkNeedsRefresh(link)) return;
+        if (event.button !== 0) return;
+        event.preventDefault();
+        if (clickPending) return;
+        clickPending = true;
+        // 主题会给 golink 链接加 target="_blank"。在点击手势内先开空白页，续签后再跳转；
+        // 否则异步回调里的 window.open 会被浏览器弹窗拦截。
+        var newTab = link.target === '_blank' || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey;
+        var opened = null;
+        if (newTab) {
+            try { opened = window.open('about:blank', '_blank'); if (opened) opened.opener = null; } catch (e) {}
+        }
+        var golink = rawGolink(link.getAttribute('href'));
+        var done = false;
+        function finish(nonces) {
+            if (done) return;
+            done = true;
+            clickPending = false;
+            if (golink && nonces) {
+                if (SIGN_MODE) {
+                    if (nonces[golink]) updateLinks(nonces);
+                } else {
+                    _cachedNonce = nonces;
+                    _cachedTick = currentTick();
+                    updateLinks(nonces);
+                }
+            }
+            var dest = link.getAttribute('href') || link.href;
+            if (!dest) return;
+            if (newTab && opened && !opened.closed) opened.location.href = dest;
+            else window.location.assign(dest);
+        }
+        if (!golink) { finish(null); return; }
+        if (SIGN_MODE) fetchSigns([golink], finish);
+        else fetchNonce(finish);
     }
 
     // 刷新调度
@@ -254,21 +320,9 @@
         }, delay);
     }
 
-    // 初始化
-
+    // 初始化：只挂点击监听，不在加载时预取 nonce，也不再用定时器刷新。
     function init() {
-        if (document.readyState === 'loading') {
-            document.addEventListener('DOMContentLoaded', function () {
-                refresh();
-                watchDOM();
-                scheduleRefresh();
-            });
-        } else {
-            refresh();
-            watchDOM();
-            scheduleRefresh();
-        }
+        document.addEventListener('click', handleGoLinkClick, true);
     }
-
     init();
 })();
